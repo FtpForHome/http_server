@@ -380,6 +380,11 @@ public final class DownloadStoragePlugin implements
                 }
 
                 @Override
+                public String getDeviceUuid() throws Exception {
+                    return runNativeStorageIo(DownloadStoragePlugin.this::getHttpDeviceUuid);
+                }
+
+                @Override
                 public List<Map<String, Object>> listDirectory(String path) throws Exception {
                     return listNativeFtpDirectory(path);
                 }
@@ -449,6 +454,16 @@ public final class DownloadStoragePlugin implements
     private Map<String, String> getNativeHttpCredentials() throws Exception {
             return runNativeStorageIo(this::getHttpCredentials);
         }
+
+    private String getHttpDeviceUuid() {
+        android.content.SharedPreferences preferences = context.getSharedPreferences(PREFERENCES, Context.MODE_PRIVATE);
+        String uuid = preferences.getString("http_upnp_uuid", null);
+        if (uuid == null || uuid.isEmpty()) {
+            uuid = java.util.UUID.randomUUID().toString();
+            preferences.edit().putString("http_upnp_uuid", uuid).apply();
+        }
+        return "uuid:" + uuid;
+    }
 
     private List<Map<String, Object>> listNativeFtpDirectory(String path) throws Exception {
             return runNativeStorageIo(() -> DownloadStoragePlugin.this.listDirectory(path));

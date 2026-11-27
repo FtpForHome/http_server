@@ -72,6 +72,11 @@ final class HttpControlStorage implements NativeHttpServer.Storage {
     }
 
     @Override
+    public String getDeviceUuid() throws Exception {
+        return delegate.getDeviceUuid();
+    }
+
+    @Override
     public List<Map<String, Object>> listDirectory(String path) throws Exception {
         pruneOldRecordsIfDue();
         String normalized = normalize(path);

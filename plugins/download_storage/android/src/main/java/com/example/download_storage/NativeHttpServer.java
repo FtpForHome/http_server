@@ -8,6 +8,7 @@ import org.w3c.dom.Document;
 import org.w3c.dom.Element;
 import org.w3c.dom.NodeList;
 import org.xml.sax.InputSource;
+import org.xml.sax.SAXException;
 
 import java.io.BufferedInputStream;
 import java.io.ByteArrayOutputStream;
@@ -19,6 +20,7 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
+import java.net.URL;
 import java.net.SocketException;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
@@ -33,6 +35,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -41,6 +44,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class NativeHttpServer {
     interface Storage {
         Map<String, String> getCredentials() throws Exception;
+        default String getDeviceUuid() throws Exception { return "uuid:" + UUID.randomUUID(); }
         List<Map<String, Object>> listDirectory(String path) throws Exception;
         Map<String, Object> stat(String path) throws Exception;
         int startReading(String path, long offset) throws Exception;
@@ -61,6 +65,7 @@ final class NativeHttpServer {
 
         default void onFilePublished(String path) {
         }
+        default void onDiagnostic(String event, String details) { }
     }
 
     static final int PRIMARY_PORT = 8080;
@@ -68,6 +73,8 @@ final class NativeHttpServer {
     private static final int MAX_HEADER_BYTES = 16 * 1024;
     private static final int MAX_CONTROL_BODY_BYTES = 64 * 1024;
     private static final int STREAM_CHUNK_BYTES = 64 * 1024;
+    private static final int MAX_UPNP_SCAN_DEPTH = 12;
+    private static final int MAX_UPNP_MEDIA_ITEMS = 10_000;
 
     private final Storage storage;
     private final Listener listener;
@@ -82,6 +89,21 @@ final class NativeHttpServer {
     private volatile String username;
     private volatile String password;
     private volatile UpnpSsdpServer upnp;
+    private final AtomicInteger systemUpdateId = new AtomicInteger(
+            Math.max(1, (int) (System.currentTimeMillis() / 1000L)));
+    private final Map<String, Subscription> subscriptions = new ConcurrentHashMap<>();
+    private final Map<String, String> directorySnapshots = new ConcurrentHashMap<>();
+    private final ExecutorService eventExecutor = Executors.newSingleThreadExecutor();
+
+    private static final class Subscription {
+        final String callback;
+        volatile long expiresAt;
+        volatile long sequence;
+        Subscription(String callback, long expiresAt) {
+            this.callback = callback;
+            this.expiresAt = expiresAt;
+        }
+    }
 
     NativeHttpServer(Storage storage, Listener listener) {
         this(storage, listener, false, PRIMARY_PORT, ALTERNATE_PORT);
@@ -145,12 +167,13 @@ final class NativeHttpServer {
         this.clientExecutor = Executors.newCachedThreadPool();
         String runningMessage = "HTTP server running on port " + activePort + ".";
         try {
-            UpnpSsdpServer discovery = new UpnpSsdpServer(activePort);
+            UpnpSsdpServer discovery = new UpnpSsdpServer(activePort, storage.getDeviceUuid());
             discovery.start();
             upnp = discovery;
         } catch (IOException discoveryError) {
             runningMessage += " UPnP discovery unavailable: " + discoveryError.getMessage();
         }
+        refreshContentDirectory();
         listener.onStatus(true, activePort, runningMessage);
 
         Thread acceptThread = new Thread(this::acceptLoop, "NativeHttpAccept-" + activePort);
@@ -163,6 +186,8 @@ final class NativeHttpServer {
         UpnpSsdpServer discovery = upnp;
         upnp = null;
         if (discovery != null) discovery.stop();
+        subscriptions.clear();
+        eventExecutor.shutdownNow();
         ServerSocket server = serverSocket;
         serverSocket = null;
         if (server != null) {
@@ -187,6 +212,69 @@ final class NativeHttpServer {
         listener.onStatus(false, 0, "HTTP server stopped.");
     }
 
+    int getSystemUpdateId() { return systemUpdateId.get(); }
+    int getActiveConnectionCount() { return activeSockets.size(); }
+
+    void refreshDiscovery() {
+        UpnpSsdpServer previous = upnp;
+        if (previous == null || stopped.get()) return;
+        try {
+            previous.stop();
+            UpnpSsdpServer refreshed = new UpnpSsdpServer(activePort, previous.getUuid());
+            refreshed.start();
+            upnp = refreshed;
+            listener.onDiagnostic("upnp_discovery_refreshed", refreshed.getLocation());
+        } catch (Exception error) {
+            listener.onDiagnostic("upnp_discovery_refresh_failed", String.valueOf(error.getMessage()));
+        }
+    }
+
+    void notifyContentChanged() {
+        systemUpdateId.updateAndGet(value -> value == Integer.MAX_VALUE ? 1 : value + 1);
+        notifySubscriptions();
+    }
+
+    private void refreshContentDirectory() {
+        // A new server session starts at a fresh, non-constant library version.
+        notifyContentChanged();
+    }
+
+    private void notifySubscriptions() {
+        long now = System.currentTimeMillis();
+        for (Map.Entry<String, Subscription> entry : subscriptions.entrySet()) {
+            Subscription subscription = entry.getValue();
+            if (subscription.expiresAt <= now) {
+                subscriptions.remove(entry.getKey(), subscription);
+                continue;
+            }
+            eventExecutor.execute(() -> sendEvent(entry.getKey(), subscription));
+        }
+    }
+
+    private void sendEvent(String sid, Subscription subscription) {
+        try (Socket callbackSocket = new Socket()) {
+            URL callback = new URL(subscription.callback);
+            int port = callback.getPort() > 0 ? callback.getPort() : 80;
+            callbackSocket.connect(new InetSocketAddress(callback.getHost(), port), 1500);
+            callbackSocket.setSoTimeout(1500);
+            byte[] body = ("<e:propertyset xmlns:e=\"urn:schemas-upnp-org:event-1-0\"><e:property><SystemUpdateID>"
+                    + systemUpdateId.get() + "</SystemUpdateID></e:property></e:propertyset>")
+                    .getBytes(StandardCharsets.UTF_8);
+            String target = callback.getFile().isEmpty() ? "/" : callback.getFile();
+            String request = "NOTIFY " + target + " HTTP/1.1\r\nHost: " + callback.getAuthority()
+                    + "\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nNT: upnp:event\r\n"
+                    + "NTS: upnp:propchange\r\nSID: " + sid + "\r\nSEQ: "
+                    + (subscription.sequence++) + "\r\nContent-Length: " + body.length
+                    + "\r\nConnection: close\r\n\r\n";
+            callbackSocket.getOutputStream().write(request.getBytes(StandardCharsets.US_ASCII));
+            callbackSocket.getOutputStream().write(body);
+            callbackSocket.getOutputStream().flush();
+            readLine(callbackSocket.getInputStream());
+        } catch (Exception error) {
+            listener.onDiagnostic("upnp_event_notify_failed", String.valueOf(error.getMessage()));
+        }
+    }
+
     private void acceptLoop() {
         while (!stopped.get()) {
             ServerSocket server = serverSocket;
@@ -196,9 +284,13 @@ final class NativeHttpServer {
             try {
                 Socket client = server.accept();
                 if (!isAllowedRemote(client.getInetAddress())) {
+                    listener.onDiagnostic("http_connection_rejected",
+                            client.getInetAddress().getHostAddress());
                     client.close();
                     continue;
                 }
+                listener.onDiagnostic("http_connection_accepted",
+                        client.getInetAddress().getHostAddress());
                 ExecutorService executor = clientExecutor;
                 if (executor == null || executor.isShutdown()) {
                     client.close();
@@ -229,6 +321,9 @@ final class NativeHttpServer {
             String requestLine = readLine(input);
             if (requestLine == null || requestLine.isEmpty()) {
                 return;
+            }
+            if (requestLine.contains("/upnp/")) {
+                listener.onDiagnostic("upnp_request_line", requestLine);
             }
             String[] parts = requestLine.split(" ");
             if (parts.length < 2) {
@@ -294,6 +389,19 @@ final class NativeHttpServer {
             InputStream input,
             OutputStream output
     ) throws Exception {
+        if (rawPath.startsWith("/upnp/")) {
+            listener.onDiagnostic("upnp_http_request", method + " " + rawPath);
+        }
+        if ("SUBSCRIBE".equals(method) && "/upnp/event/contentdirectory".equals(rawPath)) {
+            handleSubscribe(headers, output);
+            return;
+        }
+        if ("UNSUBSCRIBE".equals(method) && "/upnp/event/contentdirectory".equals(rawPath)) {
+            String sid = headers.get("sid");
+            if (sid != null) subscriptions.remove(sid);
+            sendEmpty(output, 200, "OK", "");
+            return;
+        }
         if ("GET".equals(method) || "HEAD".equals(method)) {
             boolean headOnly = "HEAD".equals(method);
             if ("/upnp/device.xml".equals(rawPath)) {
@@ -323,6 +431,10 @@ final class NativeHttpServer {
                 serveJobResult(jobId, headOnly, output);
                 return;
             }
+            if ("/playlist.m3u".equals(rawPath)) {
+                servePlaylist(headers.get("host"), headOnly, output);
+                return;
+            }
 
             String storagePath = extractFilesPath(rawPath);
             if (storagePath == null) {
@@ -350,6 +462,7 @@ final class NativeHttpServer {
                 JSONObject json = readJsonBody(headers, input);
                 String path = normalizeStoragePath(json.optString("path", ""));
                 storage.makeDirectory(path);
+                notifyContentChanged();
                 sendJson(output, 200, "OK", "{\"ok\":true}");
                 return;
             }
@@ -358,6 +471,7 @@ final class NativeHttpServer {
                 String source = normalizeStoragePath(json.optString("source", ""));
                 String destination = normalizeStoragePath(json.optString("destination", ""));
                 storage.rename(source, destination);
+                notifyContentChanged();
                 sendJson(output, 200, "OK", "{\"ok\":true}");
                 return;
             }
@@ -398,6 +512,7 @@ final class NativeHttpServer {
             } else {
                 storage.delete(storagePath);
             }
+            notifyContentChanged();
             sendJson(output, 200, "OK", "{\"ok\":true}");
             return;
         }
@@ -461,8 +576,17 @@ final class NativeHttpServer {
 
     private void handleContentDirectorySoap(Map<String, String> headers, InputStream input, OutputStream output)
             throws Exception {
-        Document request = parseSoap(headers, input);
+        listener.onDiagnostic("upnp_soap_request", "SOAPACTION=" + headers.getOrDefault("soapaction", "missing")
+                + ", contentLength=" + headers.getOrDefault("content-length", "missing"));
+        Document request;
+        try {
+            request = parseSoap(headers, input);
+        } catch (Exception error) {
+            listener.onDiagnostic("upnp_soap_parse_failed", String.valueOf(error.getMessage()));
+            throw error;
+        }
         String action = soapAction(headers, request);
+        listener.onDiagnostic("upnp_soap_action", "action=" + action);
         String response;
         if ("Browse".equals(action)) {
             String objectId = soapValue(request, "ObjectID");
@@ -470,14 +594,16 @@ final class NativeHttpServer {
             int start = parseNonNegativeInt(soapValue(request, "StartingIndex"), 0);
             int requested = parseNonNegativeInt(soapValue(request, "RequestedCount"), 0);
             BrowseResult result = browse(objectId, browseFlag, start, requested, headers.get("host"));
+            listener.onDiagnostic("upnp_browse", "object=" + objectId + ", returned=" + result.returned
+                    + ", total=" + result.total + ", update=" + systemUpdateId.get());
             response = "<u:BrowseResponse xmlns:u=\"" + UpnpSsdpServer.CONTENT_DIRECTORY + "\">"
                     + "<Result>" + xmlEscape(result.didllite) + "</Result>"
                     + "<NumberReturned>" + result.returned + "</NumberReturned>"
-                    + "<TotalMatches>" + result.total + "</TotalMatches><UpdateID>1</UpdateID>"
+                    + "<TotalMatches>" + result.total + "</TotalMatches><UpdateID>" + systemUpdateId.get() + "</UpdateID>"
                     + "</u:BrowseResponse>";
         } else if ("GetSystemUpdateID".equals(action)) {
             response = "<u:GetSystemUpdateIDResponse xmlns:u=\"" + UpnpSsdpServer.CONTENT_DIRECTORY
-                    + "\"><Id>1</Id></u:GetSystemUpdateIDResponse>";
+                    + "\"><Id>" + systemUpdateId.get() + "</Id></u:GetSystemUpdateIDResponse>";
         } else if ("GetSearchCapabilities".equals(action)) {
             response = "<u:GetSearchCapabilitiesResponse xmlns:u=\"" + UpnpSsdpServer.CONTENT_DIRECTORY
                     + "\"><SearchCaps></SearchCaps></u:GetSearchCapabilitiesResponse>";
@@ -515,12 +641,12 @@ final class NativeHttpServer {
         List<Map<String, Object>> entries;
         boolean metadata = "BrowseMetadata".equals(browseFlag);
         if (metadata && path.isEmpty()) {
-            int count = upnpVisibleCount("");
+            int count = collectRootMedia().size();
             String root = "<DIDL-Lite xmlns=\"urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/\" "
                     + "xmlns:dc=\"http://purl.org/dc/elements/1.1/\" "
                     + "xmlns:upnp=\"urn:schemas-upnp-org:metadata-1-0/upnp/\">"
                     + "<container id=\"0\" parentID=\"-1\" restricted=\"1\" childCount=\"" + count
-                    + "\"><dc:title>Device</dc:title><upnp:class>object.container.storageFolder</upnp:class>"
+                    + "\"><dc:title>All media</dc:title><upnp:class>object.container.storageFolder</upnp:class>"
                     + "</container></DIDL-Lite>";
             return new BrowseResult(root, 1, 1);
         } else if (metadata) {
@@ -528,13 +654,19 @@ final class NativeHttpServer {
             entries = new ArrayList<>();
             entries.add(item);
         } else {
-            entries = storage.listDirectory(path);
+            if (path.isEmpty()) {
+                entries = collectRootMedia();
+            } else {
+                entries = storage.listDirectory(path);
+                recordDirectorySnapshot(path, entries);
+            }
         }
+        boolean flattenedRoot = !metadata && path.isEmpty();
         List<Map<String, Object>> visible = new ArrayList<>();
         for (Map<String, Object> entry : entries) {
             String name = String.valueOf(entry.get("name"));
             if (".receiver".equals(name)) continue;
-            if (Boolean.TRUE.equals(entry.get("isDirectory")) || isMediaFile(entry, name)) visible.add(entry);
+            if (flattenedRoot || Boolean.TRUE.equals(entry.get("isDirectory")) || isMediaFile(entry, name)) visible.add(entry);
         }
         int from = metadata ? 0 : Math.min(start, visible.size());
         int to = metadata ? visible.size() : requestedCount <= 0
@@ -544,9 +676,11 @@ final class NativeHttpServer {
             Map<String, Object> entry = visible.get(index);
             String name = String.valueOf(entry.get("name"));
             boolean directory = Boolean.TRUE.equals(entry.get("isDirectory"));
-            String childPath = metadata ? path : path.isEmpty() ? name : path + "/" + name;
+            String childPath = metadata ? path : flattenedRoot
+                    ? String.valueOf(entry.get("relativePath"))
+                    : path.isEmpty() ? name : path + "/" + name;
             int lastSlash = childPath.lastIndexOf('/');
-            String parent = lastSlash < 0 ? "0" : childPath.substring(0, lastSlash);
+            String parent = flattenedRoot || lastSlash < 0 ? "0" : childPath.substring(0, lastSlash);
             if (directory) {
                 int childCount = upnpVisibleCount(childPath);
                 didl.append("<container id=\"").append(xmlEscape(childPath)).append("\" parentID=\"")
@@ -574,7 +708,15 @@ final class NativeHttpServer {
                         .append(xmlEscape(name)).append("</dc:title><upnp:class>").append(itemClass)
                         .append("</upnp:class><res protocolInfo=\"http-get:*:").append(xmlEscape(mime))
                         .append(":DLNA.ORG_OP=01\" size=\"").append(asLong(entry.get("size")))
-                        .append("\">").append(xmlEscape(url)).append("</res></item>");
+                        .append("\">").append(xmlEscape(url)).append("</res>");
+                long modified = asLong(entry.get("lastModified"));
+                if (modified > 0) {
+                    java.text.SimpleDateFormat date = new java.text.SimpleDateFormat(
+                            "yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US);
+                    date.setTimeZone(java.util.TimeZone.getTimeZone("GMT"));
+                    didl.append("<dc:date>").append(date.format(new java.util.Date(modified))).append("</dc:date>");
+                }
+                didl.append("</item>");
             }
         }
         didl.append("</DIDL-Lite>");
@@ -591,6 +733,64 @@ final class NativeHttpServer {
             this.returned = returned;
             this.total = total;
         }
+    }
+
+    private void recordDirectorySnapshot(String path, List<Map<String, Object>> entries) {
+        List<String> rows = new ArrayList<>();
+        for (Map<String, Object> item : entries) {
+            String name = String.valueOf(item.get("name"));
+            if (".receiver".equals(name)) continue;
+            rows.add(name + ":" + item.get("isDirectory") + ":" + item.get("size") + ":"
+                    + item.get("lastModified") + ":" + item.get("mimeType"));
+        }
+        java.util.Collections.sort(rows);
+        String signature = Integer.toHexString(rows.hashCode());
+        String prior = directorySnapshots.put(path, signature);
+        if (prior != null && !prior.equals(signature)) notifyContentChanged();
+    }
+
+    private List<Map<String, Object>> collectRootMedia() throws Exception {
+        List<Map<String, Object>> media = new ArrayList<>();
+        try {
+            collectRootMedia("", 0, media);
+        } catch (Exception error) {
+            listener.onDiagnostic("upnp_scan_failed", String.valueOf(error.getMessage()));
+            throw error;
+        }
+        return media;
+    }
+
+    private void collectRootMedia(String path, int depth, List<Map<String, Object>> media)
+            throws Exception {
+        if (depth > MAX_UPNP_SCAN_DEPTH || media.size() >= MAX_UPNP_MEDIA_ITEMS) return;
+        List<Map<String, Object>> entries = storage.listDirectory(path);
+        recordDirectorySnapshot(path, entries);
+        int folders = 0;
+        int recognized = 0;
+        int ignored = 0;
+        Map<String, Integer> ignoredTypes = new HashMap<>();
+        for (Map<String, Object> entry : entries) {
+            if (media.size() >= MAX_UPNP_MEDIA_ITEMS) return;
+            String name = String.valueOf(entry.get("name"));
+            if (".receiver".equals(name) || name.startsWith(".")) continue;
+            String childPath = path.isEmpty() ? name : path + "/" + name;
+            if (Boolean.TRUE.equals(entry.get("isDirectory"))) {
+                folders++;
+                collectRootMedia(childPath, depth + 1, media);
+            } else if (isMediaFile(entry, name)) {
+                Map<String, Object> item = new HashMap<>(entry);
+                item.put("relativePath", childPath);
+                media.add(item);
+                recognized++;
+            } else {
+                ignored++;
+                String type = String.valueOf(entry.getOrDefault("mimeType", guessMimeType(name)));
+                ignoredTypes.put(type, ignoredTypes.getOrDefault(type, 0) + 1);
+            }
+        }
+        listener.onDiagnostic("upnp_scan_directory", "path=" + (path.isEmpty() ? "/" : path)
+                + ", entries=" + entries.size() + ", folders=" + folders + ", media=" + recognized
+                + ", ignored=" + ignored + ", ignoredTypes=" + ignoredTypes);
     }
 
     private static boolean isMediaFile(Map<String, Object> entry, String name) {
@@ -640,13 +840,35 @@ final class NativeHttpServer {
             if (count < 0) throw new IOException("Incomplete SOAP request.");
             offset += count;
         }
+        String xml = new String(bytes, StandardCharsets.UTF_8);
+        if (xml.toUpperCase(Locale.ROOT).contains("<!DOCTYPE")) {
+            throw new IOException("DOCTYPE declarations are not allowed in SOAP requests.");
+        }
         DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
         factory.setNamespaceAware(true);
-        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
-        factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
-        factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
-        return factory.newDocumentBuilder().parse(new InputSource(new StringReader(
-                new String(bytes, StandardCharsets.UTF_8))));
+        factory.setExpandEntityReferences(false);
+        try {
+            factory.setXIncludeAware(false);
+        } catch (UnsupportedOperationException ignored) {
+            // Android's built-in parser does not implement XInclude.
+        }
+        setXmlFeatureIfSupported(factory, "http://apache.org/xml/features/disallow-doctype-decl", true);
+        setXmlFeatureIfSupported(factory, "http://xml.org/sax/features/external-general-entities", false);
+        setXmlFeatureIfSupported(factory, "http://xml.org/sax/features/external-parameter-entities", false);
+        javax.xml.parsers.DocumentBuilder builder = factory.newDocumentBuilder();
+        builder.setEntityResolver((publicId, systemId) -> {
+            throw new SAXException("External entities are not allowed in SOAP requests.");
+        });
+        return builder.parse(new InputSource(new StringReader(xml)));
+    }
+
+    private static void setXmlFeatureIfSupported(DocumentBuilderFactory factory, String feature,
+            boolean enabled) {
+        try {
+            factory.setFeature(feature, enabled);
+        } catch (Exception ignored) {
+            // DTD declarations are rejected before parsing, so unsupported hardening flags are safe to skip.
+        }
     }
 
     private static String soapAction(Map<String, String> headers, Document document) {
@@ -802,6 +1024,7 @@ final class NativeHttpServer {
             }
             storage.finishWriting(writerId);
             finished = true;
+            notifyContentChanged();
             sendJson(output, 201, "Created", "{\"ok\":true}");
         } finally {
             if (!finished) {
@@ -877,8 +1100,21 @@ final class NativeHttpServer {
         }
 
         long fileSize = asLong(item.get("size"));
+        long modified = asLong(item.get("lastModified"));
+        String etag = "\"" + Integer.toHexString((storagePath + ":" + fileSize + ":" + modified).hashCode()) + "\"";
+        String lastModified = httpDate(modified);
+        if (etag.equals(headers.get("if-none-match"))) {
+            writeResponseHeaders(output, "HTTP/1.1 304 Not Modified\r\nETag: " + etag
+                    + "\r\nLast-Modified: " + lastModified + "\r\nConnection: close\r\n\r\n");
+            return;
+        }
         String mimeType = mediaMimeType(item, storagePath);
         String rangeHeader = headers.get("range");
+        if (rangeHeader != null) listener.onDiagnostic("http_range_request", "file=" + storagePath + ", range=" + rangeHeader);
+        String ifRange = headers.get("if-range");
+        if (rangeHeader != null && ifRange != null && !ifRange.equals(etag) && !ifRange.equals(lastModified)) {
+            rangeHeader = null;
+        }
         long start = 0;
         long end = fileSize > 0 ? fileSize - 1 : 0;
         boolean partial = false;
@@ -935,6 +1171,8 @@ final class NativeHttpServer {
             resp.append("HTTP/1.1 200 OK\r\n");
         }
         resp.append("Content-Type: ").append(mimeType).append("\r\n");
+        resp.append("ETag: ").append(etag).append("\r\n");
+        resp.append("Last-Modified: ").append(lastModified).append("\r\n");
         resp.append("Accept-Ranges: bytes\r\n");
         resp.append("Content-Length: ").append(contentLength).append("\r\n");
         resp.append("Connection: close\r\n\r\n");
@@ -971,6 +1209,90 @@ final class NativeHttpServer {
                 "Connection: close\r\n\r\n";
         output.write(headers.getBytes(StandardCharsets.US_ASCII));
         output.flush();
+    }
+
+    private static String httpDate(long millis) {
+        java.text.SimpleDateFormat format = new java.text.SimpleDateFormat(
+                "EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US);
+        format.setTimeZone(java.util.TimeZone.getTimeZone("GMT"));
+        return format.format(new java.util.Date(Math.max(0, millis)));
+    }
+
+    private static void writeResponseHeaders(OutputStream output, String headers) throws IOException {
+        output.write(headers.getBytes(StandardCharsets.US_ASCII));
+        output.flush();
+    }
+
+    private void handleSubscribe(Map<String, String> headers, OutputStream output) throws IOException {
+        String sid = headers.get("sid");
+        if (sid != null) {
+            Subscription existing = subscriptions.get(sid);
+            if (existing == null) {
+                sendError(output, 412, "Precondition Failed", "Unknown subscription.");
+                return;
+            }
+            existing.expiresAt = System.currentTimeMillis() + parseTimeout(headers.get("timeout"));
+            writeResponseHeaders(output, "HTTP/1.1 200 OK\r\nSID: " + sid + "\r\nTIMEOUT: Second-1800\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            return;
+        }
+        String callbackHeader = headers.get("callback");
+        String callback = callbackHeader == null ? null : callbackHeader.replace("<", "").replace(">", "").trim();
+        String nt = headers.get("nt");
+        if (callback == null || callback.isEmpty() || !"upnp:event".equalsIgnoreCase(nt)) {
+            sendError(output, 412, "Precondition Failed", "Callback and NT: upnp:event are required.");
+            return;
+        }
+        try {
+            URL callbackUrl = new URL(callback);
+            if (!"http".equalsIgnoreCase(callbackUrl.getProtocol())
+                    || callbackUrl.getUserInfo() != null
+                    || callbackUrl.getPort() > 65535) throw new IOException("Invalid callback URL.");
+            InetAddress address = InetAddress.getByName(callbackUrl.getHost());
+            if (!isAllowedRemote(address)) throw new IOException("Callback must be on the local network.");
+        } catch (Exception error) {
+            sendError(output, 412, "Precondition Failed", "Invalid local event callback.");
+            return;
+        }
+        sid = "uuid:" + UUID.randomUUID();
+        Subscription subscription = new Subscription(callback, System.currentTimeMillis() + parseTimeout(headers.get("timeout")));
+        subscriptions.put(sid, subscription);
+        writeResponseHeaders(output, "HTTP/1.1 200 OK\r\nSID: " + sid + "\r\nTIMEOUT: Second-1800\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        final String createdSid = sid;
+        eventExecutor.execute(() -> sendEvent(createdSid, subscription));
+    }
+
+    private static long parseTimeout(String value) {
+        if (value == null || !value.toLowerCase(Locale.ROOT).startsWith("second-")) return 1_800_000;
+        try { return Math.min(86_400_000, Math.max(60_000, Long.parseLong(value.substring(7)) * 1000)); }
+        catch (NumberFormatException ignored) { return 1_800_000; }
+    }
+
+    private void servePlaylist(String host, boolean headOnly, OutputStream output) throws Exception {
+        String authority = host == null || host.isEmpty() ? "127.0.0.1:" + activePort : host;
+        StringBuilder playlist = new StringBuilder("#EXTM3U\n");
+        appendPlaylistEntries("", authority, playlist, 0, new int[]{0});
+        byte[] body = playlist.toString().getBytes(StandardCharsets.UTF_8);
+        writeResponseHeaders(output, "HTTP/1.1 200 OK\r\nContent-Type: audio/x-mpegurl; charset=utf-8\r\nContent-Length: "
+                + body.length + "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+        if (!headOnly) output.write(body);
+        output.flush();
+    }
+
+    private void appendPlaylistEntries(String path, String authority, StringBuilder playlist,
+            int depth, int[] count) throws Exception {
+        if (depth > 8 || count[0] >= 5000) return;
+        for (Map<String, Object> item : storage.listDirectory(path)) {
+            String name = String.valueOf(item.get("name"));
+            if (name.startsWith(".")) continue;
+            String child = path.isEmpty() ? name : path + "/" + name;
+            if (Boolean.TRUE.equals(item.get("isDirectory"))) {
+                appendPlaylistEntries(child, authority, playlist, depth + 1, count);
+            } else if (isMediaFile(item, name)) {
+                playlist.append("#EXTINF:-1,").append(name.replace("\r", " ").replace("\n", " ")).append('\n')
+                        .append("http://").append(authority).append("/files/").append(encodePath(child)).append('\n');
+                count[0]++;
+            }
+        }
     }
 
     private String buildDirectoryHtml(String storagePath, List<Map<String, Object>> entries) {
@@ -1095,6 +1417,7 @@ final class NativeHttpServer {
                 || "/files".equals(rawPath)
                 || "/files/".equals(rawPath)
                 || rawPath.startsWith("/files/")
+                || "/playlist.m3u".equals(rawPath)
                 || rawPath.startsWith("/upnp/"));
         if (mediaRead && rawPath.startsWith("/files/")) {
             String storagePath = extractFilesPath(rawPath);
@@ -1103,7 +1426,8 @@ final class NativeHttpServer {
                 return false;
             }
         }
-        return mediaRead || "POST".equals(method)
+        return mediaRead || ("SUBSCRIBE".equals(method) || "UNSUBSCRIBE".equals(method))
+                && "/upnp/event/contentdirectory".equals(rawPath) || "POST".equals(method)
                 && ("/upnp/control/contentdirectory".equals(rawPath)
                 || "/upnp/control/connectionmanager".equals(rawPath));
     }
@@ -1147,6 +1471,14 @@ final class NativeHttpServer {
     private void sendError(OutputStream output, int code, String reason, String message) throws IOException {
         String json = new JSONObject(Map.of("error", message)).toString();
         sendJson(output, code, reason, json);
+    }
+
+    private static void sendEmpty(OutputStream output, int code, String reason, String extraHeaders)
+            throws IOException {
+        String headers = "HTTP/1.1 " + code + " " + reason + "\r\n" + extraHeaders
+                + "Content-Length: 0\r\nConnection: close\r\n\r\n";
+        output.write(headers.getBytes(StandardCharsets.US_ASCII));
+        output.flush();
     }
 
     private static String readLine(InputStream input) throws IOException {

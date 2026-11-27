@@ -5,9 +5,11 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../app_config.dart';
-import '../services/http_server.dart';
 import '../utils/network_utils.dart';
 import 'diagnostics_log_page.dart';
+
+const int _httpPrimaryPort = 8080;
+const int _httpAlternatePort = 8081;
 
 class _ReceiverLogo extends StatelessWidget {
   const _ReceiverLogo();
@@ -237,6 +239,11 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
       _httpStatusText = 'Starting HTTP server...';
     });
     try {
+      final localNetworkGranted = await deviceChannel
+          .invokeMethod<bool>('requestLocalNetworkPermission');
+      if (localNetworkGranted == false) {
+        throw StateError('Allow local network access so VLC on your TV can find and stream media.');
+      }
       await downloadStorageChannel.invokeMethod<void>('startNativeHttpService');
       String lastMessage = 'Native HTTP server did not start.';
       for (var attempt = 0; attempt < 40; attempt++) {
@@ -331,8 +338,7 @@ class _ReceiverHomePageState extends State<ReceiverHomePage>
   Widget build(BuildContext context) {
     final downloadDirectory = _downloadDirectory;
     final httpEndpoint = _httpAddress == null || _httpPort == null
-        ? 'Primary port: ${HttpMediaServer.primaryPort} '
-              '(alternate ${HttpMediaServer.alternatePort})'
+        ? 'Primary port: $_httpPrimaryPort (alternate $_httpAlternatePort)'
         : 'http://${_httpAddress!}:$_httpPort/';
     return Scaffold(
       appBar: AppBar(

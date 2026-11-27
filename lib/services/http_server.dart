@@ -7,6 +7,8 @@ import 'package:flutter/services.dart';
 
 typedef HttpStatusCallback = void Function(String message);
 
+/// Legacy Dart server retained for the soak-test harness.
+/// The Android app runs NativeHttpService so playback and UPnP use one server.
 class HttpMediaServer {
   HttpMediaServer({
     required MethodChannel storage,

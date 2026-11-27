@@ -32,15 +32,17 @@ final class UpnpSsdpServer {
         }
     }
 
-    private final String uuid = "uuid:" + UUID.randomUUID();
+    private final String uuid;
     private final int httpPort;
     private final AtomicBoolean stopped = new AtomicBoolean(true);
     private volatile MulticastSocket socket;
     private volatile NetworkInterface networkInterface;
     private volatile Inet4Address localAddress;
 
-    UpnpSsdpServer(int httpPort) {
+    UpnpSsdpServer(int httpPort, String uuid) {
         this.httpPort = httpPort;
+        this.uuid = uuid == null || uuid.isEmpty() ? "uuid:" + UUID.randomUUID()
+                : (uuid.startsWith("uuid:") ? uuid : "uuid:" + uuid);
     }
 
     String getUuid() {

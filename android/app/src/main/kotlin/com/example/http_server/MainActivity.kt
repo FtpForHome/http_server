@@ -13,12 +13,15 @@ class MainActivity : FlutterActivity() {
     companion object {
         private const val DEVICE_CHANNEL = "com.example.http_server/device"
         private const val DIRECTORY_PICKER_REQUEST_CODE = 1002
+        private const val LOCAL_NETWORK_PERMISSION_REQUEST_CODE = 1003
+        private const val ACCESS_LOCAL_NETWORK = "android.permission.ACCESS_LOCAL_NETWORK"
         private const val DOWNLOAD_PREFERENCES = "download_settings"
         private const val DOWNLOAD_DIRECTORY_KEY = "directory_path"
         private const val DOWNLOAD_DIRECTORY_URI_KEY = "directory_tree_uri"
     }
 
     private var pendingDirectoryPickerResult: MethodChannel.Result? = null
+    private var pendingLocalNetworkResult: MethodChannel.Result? = null
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
@@ -43,9 +46,39 @@ class MainActivity : FlutterActivity() {
                     "pickDownloadDirectory" -> {
                         pickDownloadDirectory(result)
                     }
+                    "requestLocalNetworkPermission" -> requestLocalNetworkPermission(result)
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    private fun requestLocalNetworkPermission(result: MethodChannel.Result) {
+        if (android.os.Build.VERSION.SDK_INT < 37 ||
+            applicationInfo.targetSdkVersion < 37 ||
+            checkSelfPermission(ACCESS_LOCAL_NETWORK) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        ) {
+            result.success(true)
+            return
+        }
+        if (pendingLocalNetworkResult != null) {
+            result.error("permission_in_progress", "Local network permission request is already open.", null)
+            return
+        }
+        pendingLocalNetworkResult = result
+        requestPermissions(arrayOf(ACCESS_LOCAL_NETWORK), LOCAL_NETWORK_PERMISSION_REQUEST_CODE)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != LOCAL_NETWORK_PERMISSION_REQUEST_CODE) return
+        val result = pendingLocalNetworkResult ?: return
+        pendingLocalNetworkResult = null
+        result.success(grantResults.isNotEmpty() &&
+            grantResults[0] == android.content.pm.PackageManager.PERMISSION_GRANTED)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {

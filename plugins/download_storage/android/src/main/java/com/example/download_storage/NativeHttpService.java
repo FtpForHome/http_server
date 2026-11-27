@@ -9,6 +9,8 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.wifi.WifiManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
 import android.os.Build;
 import android.os.IBinder;
 import android.util.Log;
@@ -47,6 +49,8 @@ public final class NativeHttpService extends Service {
     private volatile String startupError;
     private WifiManager.WifiLock wifiLock;
     private WifiManager.MulticastLock multicastLock;
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
 
     public static Intent serviceIntent(Context context) {
         return new Intent(context, NativeHttpService.class);
@@ -91,6 +95,7 @@ public final class NativeHttpService extends Service {
             return;
         }
         acquireWifiLock();
+        registerNetworkCallback();
         writeStatus(false, 0, "Starting native HTTP server...");
     }
 
@@ -149,6 +154,11 @@ public final class NativeHttpService extends Service {
                         @Override
                         public void onFilePublished(String path) {
                             enqueueUploadedJob(path);
+                        }
+
+                        @Override
+                        public void onDiagnostic(String event, String details) {
+                            recordDiagnostic(event, details);
                         }
                     }
             );
@@ -276,6 +286,8 @@ public final class NativeHttpService extends Service {
                 }
             };
             String fileName = downloader.download(url, requestedName, progress);
+            NativeHttpServer runningServer = httpServer;
+            if (runningServer != null) runningServer.notifyContentChanged();
             writeJobResult(
                     jobId,
                     "completed",
@@ -366,6 +378,11 @@ public final class NativeHttpService extends Service {
                         "Native HTTP service is stopped."
                 ))
                 .put("updatedAtMs", System.currentTimeMillis());
+        NativeHttpServer server = httpServer;
+        if (server != null && server.isRunning()) {
+            status.put("contentUpdateId", server.getSystemUpdateId())
+                    .put("activeConnections", server.getActiveConnectionCount());
+        }
         File batteryFile = new File(getFilesDir(), "battery_state.json");
         if (batteryFile.isFile()) {
             byte[] bytes = new byte[(int) Math.min(batteryFile.length(), 4096)];
@@ -461,6 +478,40 @@ public final class NativeHttpService extends Service {
         }
     }
 
+    private void registerNetworkCallback() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return;
+        Object service = getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (!(service instanceof ConnectivityManager)) return;
+        connectivityManager = (ConnectivityManager) service;
+        networkCallback = new ConnectivityManager.NetworkCallback() {
+            @Override public void onAvailable(Network network) { refreshDiscovery(); }
+            @Override public void onLost(Network network) { refreshDiscovery(); }
+            private void refreshDiscovery() {
+                serviceExecutor.execute(() -> {
+                    NativeHttpServer server = httpServer;
+                    if (server != null && server.isRunning()) server.refreshDiscovery();
+                });
+            }
+        };
+        try {
+            connectivityManager.registerDefaultNetworkCallback(networkCallback);
+        } catch (RuntimeException error) {
+            networkCallback = null;
+            recordDiagnostic("http_network_callback_failed", String.valueOf(error.getMessage()));
+        }
+    }
+
+    private void unregisterNetworkCallback() {
+        ConnectivityManager manager = connectivityManager;
+        ConnectivityManager.NetworkCallback callback = networkCallback;
+        connectivityManager = null;
+        networkCallback = null;
+        if (manager != null && callback != null) {
+            try { manager.unregisterNetworkCallback(callback); }
+            catch (RuntimeException ignored) { }
+        }
+    }
+
     private void createNotificationChannel() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) {
             return;
@@ -533,6 +584,7 @@ public final class NativeHttpService extends Service {
     public void onDestroy() {
         serviceCreated = false;
         stopping.set(true);
+        unregisterNetworkCallback();
         NativeUrlDownloader downloader = activeDownloader;
         if (downloader != null) {
             downloader.cancel();
