@@ -1,0 +1,19 @@
+name: download_storage
+description: SAF-backed download writing and native HTTP server for the HTTP receiver.
+publish_to: none
+version: 0.1.0
+
+environment:
+  sdk: ^3.14.0
+  flutter: ">=3.3.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+flutter:
+  plugin:
+    platforms:
+      android:
+        package: com.example.download_storage
+        pluginClass: DownloadStoragePlugin
