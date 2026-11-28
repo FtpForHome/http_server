@@ -7,7 +7,11 @@ import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.provider.DocumentsContract;
+import android.system.ErrnoException;
+import android.system.Os;
+import android.system.OsConstants;
 import android.webkit.MimeTypeMap;
 
 import androidx.annotation.NonNull;
@@ -962,37 +966,68 @@ public final class DownloadStoragePlugin implements
             if (!file.isFile()) {
                 throw new IOException("FTP file does not exist.");
             }
-            input = new FileInputStream(file);
+            FileInputStream fileInput = new FileInputStream(file);
+            try {
+                fileInput.getChannel().position(offset);
+            } catch (Exception error) {
+                fileInput.close();
+                throw error;
+            }
+            input = fileInput;
         } else {
             Uri uri = documentUri(treeUri, normalized);
             if (isDirectory(uri)) {
                 throw new IOException("FTP item is a folder, not a file.");
             }
-            input = context.getContentResolver().openInputStream(uri);
-            if (input == null) {
-                throw new IOException("Could not open the FTP file.");
-            }
-        }
-        try {
-            skipFully(input, offset);
-        } catch (Exception error) {
-            input.close();
-            throw error;
+            input = openDocumentReader(uri, offset);
         }
         int id = nextWriterId.incrementAndGet();
         readers.put(id, new ActiveReader(input));
         return id;
     }
 
+    private InputStream openDocumentReader(Uri uri, long offset) throws IOException {
+        ParcelFileDescriptor descriptor = null;
+        try {
+            descriptor = context.getContentResolver().openFileDescriptor(uri, "r");
+            if (descriptor != null) {
+                Os.lseek(descriptor.getFileDescriptor(), offset, OsConstants.SEEK_SET);
+                ParcelFileDescriptor.AutoCloseInputStream input =
+                        new ParcelFileDescriptor.AutoCloseInputStream(descriptor);
+                descriptor = null;
+                return input;
+            }
+        } catch (ErrnoException | IOException | UnsupportedOperationException seekUnavailable) {
+            // Some document providers expose pipes instead of seekable file descriptors.
+        } finally {
+            if (descriptor != null) {
+                try { descriptor.close(); } catch (IOException ignored) { }
+            }
+        }
+
+        InputStream input = context.getContentResolver().openInputStream(uri);
+        if (input == null) throw new IOException("Could not open the FTP file.");
+        try {
+            skipFully(input, offset);
+            return input;
+        } catch (Exception error) {
+            try { input.close(); } catch (IOException ignored) { }
+            if (error instanceof IOException) throw (IOException) error;
+            throw new IOException("Could not seek to the requested file position.", error);
+        }
+    }
+
     private void skipFully(InputStream input, long bytes) throws IOException {
         long remaining = bytes;
+        byte[] discard = new byte[64 * 1024];
         while (remaining > 0) {
             long skipped = input.skip(remaining);
             if (skipped == 0) {
-                if (input.read() < 0) {
+                int count = input.read(discard, 0, (int) Math.min(discard.length, remaining));
+                if (count < 0) {
                     throw new IOException("FTP restart offset exceeds file size.");
                 }
-                skipped = 1;
+                skipped = count;
             }
             remaining -= skipped;
         }

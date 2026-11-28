@@ -72,7 +72,7 @@ final class NativeHttpServer {
     static final int ALTERNATE_PORT = 8081;
     private static final int MAX_HEADER_BYTES = 16 * 1024;
     private static final int MAX_CONTROL_BODY_BYTES = 64 * 1024;
-    private static final int STREAM_CHUNK_BYTES = 64 * 1024;
+    private static final int STREAM_CHUNK_BYTES = 256 * 1024;
     private static final int MAX_UPNP_SCAN_DEPTH = 12;
     private static final int MAX_UPNP_MEDIA_ITEMS = 10_000;
 
@@ -1183,7 +1183,13 @@ final class NativeHttpServer {
             return;
         }
 
+        long seekStartedAt = System.currentTimeMillis();
         int readerId = storage.startReading(storagePath, start);
+        if (start > 0) {
+            listener.onDiagnostic("http_range_seek_ready", "file=" + storagePath
+                    + ", offset=" + start + ", elapsedMs="
+                    + (System.currentTimeMillis() - seekStartedAt));
+        }
         try {
             long remaining = contentLength;
             while (remaining > 0) {
